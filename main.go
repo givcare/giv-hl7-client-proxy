@@ -21,11 +21,27 @@ type config struct {
 	listenAddr   string
 	upstreamAddr string
 
-	caFile      string
-	clientCert  string
-	clientKey   string
-	serverName  string
-	dialTimeout time.Duration
+	caFile              string
+	clientCert          string
+	clientKey           string
+	clientKeyPassPhrase string
+	serverName          string
+	dialTimeout         time.Duration
+	idleTimeout         time.Duration
+}
+
+// cliOptions captures user-facing CLI arguments.
+// File path values are represented as strings in Go.
+type cliOptions struct {
+	In                  string
+	Out                 string
+	ClientCert          string
+	ClientKey           string
+	ClientKeyPassPhrase string
+	RootCACert          string
+	ServerName          string
+	DialTimeoutSeconds  int
+	IdleTimeoutSeconds  int
 }
 
 func main() {
@@ -84,35 +100,63 @@ func main() {
 }
 
 func parseFlags() config {
-	var cfg config
+	opts := cliOptions{
+		In:                  "127.0.0.1:6660",
+		Out:                 "127.0.0.1:6661",
+		ClientCert:          "./client.crt",
+		ClientKey:           "./client.key",
+		RootCACert:          "./ca.pem",
+		ClientKeyPassPhrase: "",
+		ServerName:          "",
+		DialTimeoutSeconds:  10,
+		IdleTimeoutSeconds:  30,
+	}
 
-	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:6660",
+	// Getopt-style long options.
+	flag.StringVar(&opts.In, "in", opts.In,
 		"local listen address for plain MLLP (e.g. 127.0.0.1:6660)")
-	flag.StringVar(&cfg.upstreamAddr, "upstream", "127.0.0.1:6661",
+	flag.StringVar(&opts.Out, "out", opts.Out,
 		"upstream MLLP server address using mTLS (host:port)")
-
-	flag.StringVar(&cfg.caFile, "ca", "./ca.pem",
-		"CA certificate file used to verify upstream server")
-	flag.StringVar(&cfg.clientCert, "cert", "./client.crt",
-		"client certificate for mTLS")
-	flag.StringVar(&cfg.clientKey, "key", "./client.key",
-		"client private key for mTLS")
-	flag.StringVar(&cfg.serverName, "servername", "",
+	flag.StringVar(&opts.ClientCert, "client-cert", opts.ClientCert,
+		"client certificate filepath for mTLS")
+	flag.StringVar(&opts.ClientKey, "client-key", opts.ClientKey,
+		"client private key filepath for mTLS")
+	flag.StringVar(&opts.ClientKeyPassPhrase, "client-key-passphrase", opts.ClientKeyPassPhrase,
+		"optional passphrase for client private key")
+	flag.StringVar(&opts.RootCACert, "root-ca-cert", opts.RootCACert,
+		"root CA certificate filepath used to verify upstream server")
+	flag.StringVar(&opts.ServerName, "servername", "",
 		"TLS ServerName/SNI for upstream (defaults to upstream host)")
-
-	var dialTimeoutSec int
-	flag.IntVar(&dialTimeoutSec, "dial-timeout", 10,
+	flag.IntVar(&opts.DialTimeoutSeconds, "dial-timeout", opts.DialTimeoutSeconds,
 		"upstream dial timeout in seconds")
+	flag.IntVar(&opts.IdleTimeoutSeconds, "idle-timeout", opts.IdleTimeoutSeconds,
+		"idle read/write timeout in seconds for active proxy connections")
+
+	// Getopt-style short aliases.
+	flag.StringVar(&opts.In, "i", opts.In, "alias for -in")
+	flag.StringVar(&opts.Out, "o", opts.Out, "alias for -out")
+	flag.StringVar(&opts.ClientCert, "c", opts.ClientCert, "alias for -client-cert")
+	flag.StringVar(&opts.ClientKey, "k", opts.ClientKey, "alias for -client-key")
+	flag.StringVar(&opts.ClientKeyPassPhrase, "p", opts.ClientKeyPassPhrase, "alias for -client-key-passphrase")
+	flag.StringVar(&opts.RootCACert, "r", opts.RootCACert, "alias for -root-ca-cert")
 
 	flag.Parse()
 
-	cfg.dialTimeout = time.Duration(dialTimeoutSec) * time.Second
-
-	if cfg.listenAddr == "" || cfg.upstreamAddr == "" {
-		log.Fatal("both -listen and -upstream must be specified")
+	if opts.In == "" || opts.Out == "" {
+		log.Fatal("both -in and -out must be specified")
 	}
 
-	return cfg
+	return config{
+		listenAddr:          opts.In,
+		upstreamAddr:        opts.Out,
+		caFile:              opts.RootCACert,
+		clientCert:          opts.ClientCert,
+		clientKey:           opts.ClientKey,
+		clientKeyPassPhrase: opts.ClientKeyPassPhrase,
+		serverName:          opts.ServerName,
+		dialTimeout:         time.Duration(opts.DialTimeoutSeconds) * time.Second,
+		idleTimeout:         time.Duration(opts.IdleTimeoutSeconds) * time.Second,
+	}
 }
 
 func loadTLSConfig(cfg config) (*tls.Config, error) {
@@ -173,12 +217,14 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 
 	// Wrap in TLS client for mTLS
 	tlsConn := tls.Client(rawUpstream, tlsCfg)
+	_ = tlsConn.SetDeadline(time.Now().Add(cfg.dialTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		log.Printf("TLS handshake failed to %s: %v",
 			cfg.upstreamAddr, err)
 		rawUpstream.Close()
 		return
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
 
 	defer tlsConn.Close()
 
@@ -189,14 +235,12 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 
 	// Upstream -> client
 	go func() {
-		_, err := io.Copy(clientConn, tlsConn)
-		errCh <- err
+		errCh <- copyWithIdleTimeout(clientConn, tlsConn, cfg.idleTimeout)
 	}()
 
 	// Client -> upstream
 	go func() {
-		_, err := io.Copy(tlsConn, clientConn)
-		errCh <- err
+		errCh <- copyWithIdleTimeout(tlsConn, clientConn, cfg.idleTimeout)
 	}()
 
 	// Wait for either direction to finish
@@ -216,4 +260,21 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 	}
 
 	log.Printf("connection closed for %s", clientAddr)
+}
+
+func copyWithIdleTimeout(dst net.Conn, src net.Conn, idleTimeout time.Duration) error {
+	buf := make([]byte, 32*1024)
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
 }
