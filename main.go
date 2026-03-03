@@ -8,7 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"os"
 	"os/signal"
@@ -26,32 +26,89 @@ type config struct {
 	clientKey   string
 	serverName  string
 	dialTimeout time.Duration
+	logLevel    string
+	logFile     string
+}
+
+var appLogger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+	Level: slog.LevelInfo,
+}))
+
+func parseLogLevel(raw string) (slog.Level, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "DEBUG":
+		return slog.LevelDebug, nil
+	case "INFO", "":
+		return slog.LevelInfo, nil
+	case "WARN", "WARNING":
+		return slog.LevelWarn, nil
+	case "ERROR":
+		return slog.LevelError, nil
+	default:
+		return slog.LevelInfo, fmt.Errorf("invalid log level %q (use DEBUG|INFO|WARN|ERROR)", raw)
+	}
+}
+
+func configureLogging(cfg config) (func(), error) {
+	level, err := parseLogLevel(cfg.logLevel)
+	if err != nil {
+		return nil, err
+	}
+
+	out := io.Writer(os.Stdout)
+	if strings.TrimSpace(cfg.logFile) == "" {
+		handler := slog.NewTextHandler(out, &slog.HandlerOptions{
+			Level: level,
+		})
+		appLogger = slog.New(handler)
+		slog.SetDefault(appLogger)
+		return func() {}, nil
+	}
+
+	f, err := os.OpenFile(cfg.logFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("opening log file %q: %w", cfg.logFile, err)
+	}
+	handler := slog.NewTextHandler(f, &slog.HandlerOptions{
+		Level: level,
+	})
+	appLogger = slog.New(handler)
+	slog.SetDefault(appLogger)
+
+	return func() {
+		_ = f.Close()
+	}, nil
+}
+
+func fatalf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	appLogger.Error(msg)
+	os.Exit(1)
 }
 
 func main() {
 	cfg := parseFlags()
-
-	if cfg.serverName == "" {
-		// default SNI/ServerName is host part of upstream
-		host, _, err := net.SplitHostPort(cfg.upstreamAddr)
-		if err == nil {
-			cfg.serverName = host
-		}
+	closeLog, err := configureLogging(cfg)
+	if err != nil {
+		fatalf("failed to configure logging: %v", err)
 	}
+	defer closeLog()
 
 	tlsCfg, err := loadTLSConfig(cfg)
 	if err != nil {
-		log.Fatalf("failed to load TLS config: %v", err)
+		fatalf("failed to load TLS config: %v", err)
 	}
 
 	ln, err := net.Listen("tcp", cfg.listenAddr)
 	if err != nil {
-		log.Fatalf("failed to listen on %s: %v", cfg.listenAddr, err)
+		fatalf("failed to listen on %s: %v", cfg.listenAddr, err)
 	}
 	defer ln.Close()
 
-	log.Printf("MLLP proxy listening on %s -> mTLS to %s (serverName=%q)",
-		cfg.listenAddr, cfg.upstreamAddr, cfg.serverName)
+	appLogger.Info("MLLP proxy listening",
+		"listen", cfg.listenAddr,
+		"upstream", cfg.upstreamAddr,
+		"serverName", cfg.serverName)
 
 	// Graceful shutdown handling
 	ctx, cancel := context.WithCancel(context.Background())
@@ -61,7 +118,7 @@ func main() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		s := <-sigCh
-		log.Printf("shutdown signal received: %v", s)
+		appLogger.Info("shutdown signal received", "signal", s.String())
 		cancel()
 		_ = ln.Close() // this will unblock Accept
 	}()
@@ -71,10 +128,10 @@ func main() {
 		if err != nil {
 			select {
 			case <-ctx.Done():
-				log.Println("listener closed, shutting down")
+				appLogger.Info("listener closed, shutting down")
 				return
 			default:
-				log.Printf("accept error: %v", err)
+				appLogger.Warn("accept error", "error", err)
 				continue
 			}
 		}
@@ -85,31 +142,53 @@ func main() {
 
 func parseFlags() config {
 	var cfg config
-
-	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:6660",
+	flag.StringVar(&cfg.listenAddr, "listen", "",
 		"local listen address for plain MLLP (e.g. 127.0.0.1:6660)")
-	flag.StringVar(&cfg.upstreamAddr, "upstream", "127.0.0.1:6661",
+	flag.StringVar(&cfg.upstreamAddr, "upstream", "",
 		"upstream MLLP server address using mTLS (host:port)")
 
-	flag.StringVar(&cfg.caFile, "ca", "./ca.pem",
+	flag.StringVar(&cfg.caFile, "ca", "",
 		"CA certificate file used to verify upstream server")
-	flag.StringVar(&cfg.clientCert, "cert", "./client.crt",
+	flag.StringVar(&cfg.clientCert, "cert", "",
 		"client certificate for mTLS")
-	flag.StringVar(&cfg.clientKey, "key", "./client.key",
+	flag.StringVar(&cfg.clientKey, "key", "",
 		"client private key for mTLS")
 	flag.StringVar(&cfg.serverName, "servername", "",
-		"TLS ServerName/SNI for upstream (defaults to upstream host)")
+		"TLS ServerName/SNI for upstream")
 
 	var dialTimeoutSec int
 	flag.IntVar(&dialTimeoutSec, "dial-timeout", 10,
 		"upstream dial timeout in seconds")
+	flag.StringVar(&cfg.logLevel, "log-level", "INFO",
+		"log verbosity (DEBUG, INFO, WARN, ERROR)")
+	flag.StringVar(&cfg.logFile, "log-file", "",
+		"log file path (defaults to stdout)")
 
 	flag.Parse()
 
 	cfg.dialTimeout = time.Duration(dialTimeoutSec) * time.Second
 
-	if cfg.listenAddr == "" || cfg.upstreamAddr == "" {
-		log.Fatal("both -listen and -upstream must be specified")
+	missing := make([]string, 0, 6)
+	if strings.TrimSpace(cfg.listenAddr) == "" {
+		missing = append(missing, "-listen")
+	}
+	if strings.TrimSpace(cfg.upstreamAddr) == "" {
+		missing = append(missing, "-upstream")
+	}
+	if strings.TrimSpace(cfg.caFile) == "" {
+		missing = append(missing, "-ca")
+	}
+	if strings.TrimSpace(cfg.clientCert) == "" {
+		missing = append(missing, "-cert")
+	}
+	if strings.TrimSpace(cfg.clientKey) == "" {
+		missing = append(missing, "-key")
+	}
+	if strings.TrimSpace(cfg.serverName) == "" {
+		missing = append(missing, "-servername")
+	}
+	if len(missing) > 0 {
+		fatalf("missing required flag(s): %s", strings.Join(missing, ", "))
 	}
 
 	return cfg
@@ -157,7 +236,7 @@ func isNetClosed(err error) bool {
 func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tls.Config) {
 	defer clientConn.Close()
 	clientAddr := clientConn.RemoteAddr().String()
-	log.Printf("incoming connection from %s", clientAddr)
+	appLogger.Debug("incoming connection", "client", clientAddr)
 
 	// Dial upstream with mTLS
 	dialer := &net.Dialer{
@@ -166,23 +245,27 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 
 	rawUpstream, err := dialer.DialContext(ctx, "tcp", cfg.upstreamAddr)
 	if err != nil {
-		log.Printf("failed to connect to upstream %s: %v",
-			cfg.upstreamAddr, err)
+		appLogger.Error("failed to connect to upstream",
+			"upstream", cfg.upstreamAddr,
+			"error", err)
 		return
 	}
 
 	// Wrap in TLS client for mTLS
 	tlsConn := tls.Client(rawUpstream, tlsCfg)
 	if err := tlsConn.Handshake(); err != nil {
-		log.Printf("TLS handshake failed to %s: %v",
-			cfg.upstreamAddr, err)
+		appLogger.Error("TLS handshake failed",
+			"upstream", cfg.upstreamAddr,
+			"error", err)
 		rawUpstream.Close()
 		return
 	}
 
 	defer tlsConn.Close()
 
-	log.Printf("proxied %s <-> %s over mTLS", clientAddr, cfg.upstreamAddr)
+	appLogger.Info("proxied connection over mTLS",
+		"client", clientAddr,
+		"upstream", cfg.upstreamAddr)
 
 	// Bi-directional copy: client <-> upstream
 	errCh := make(chan error, 2)
@@ -202,7 +285,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 	// Wait for either direction to finish
 	err1 := <-errCh
 	if err1 != nil && err1 != io.EOF {
-		log.Printf("proxy copy error (first): %v", err1)
+		appLogger.Warn("proxy copy error (first direction)", "error", err1)
 	}
 
 	// Close both sides to stop the other copy
@@ -212,8 +295,8 @@ func handleConn(ctx context.Context, clientConn net.Conn, cfg config, tlsCfg *tl
 	// Drain second error just so goroutine can exit cleanly
 	err2 := <-errCh
 	if err2 != nil && err2 != io.EOF && !isNetClosed(err2) {
-		log.Printf("proxy copy error (second): %v", err2)
+		appLogger.Warn("proxy copy error (second direction)", "error", err2)
 	}
 
-	log.Printf("connection closed for %s", clientAddr)
+	appLogger.Debug("connection closed", "client", clientAddr)
 }
