@@ -94,14 +94,6 @@ func main() {
 	}
 	defer closeLog()
 
-	if cfg.serverName == "" {
-		// default SNI/ServerName is host part of upstream
-		host, _, err := net.SplitHostPort(cfg.upstreamAddr)
-		if err == nil {
-			cfg.serverName = host
-		}
-	}
-
 	tlsCfg, err := loadTLSConfig(cfg)
 	if err != nil {
 		fatalf("failed to load TLS config: %v", err)
@@ -150,19 +142,19 @@ func main() {
 
 func parseFlags() config {
 	var cfg config
-	flag.StringVar(&cfg.listenAddr, "listen", "127.0.0.1:6660",
+	flag.StringVar(&cfg.listenAddr, "listen", "",
 		"local listen address for plain MLLP (e.g. 127.0.0.1:6660)")
-	flag.StringVar(&cfg.upstreamAddr, "upstream", "127.0.0.1:6661",
+	flag.StringVar(&cfg.upstreamAddr, "upstream", "",
 		"upstream MLLP server address using mTLS (host:port)")
 
-	flag.StringVar(&cfg.caFile, "ca", "./ca.pem",
+	flag.StringVar(&cfg.caFile, "ca", "",
 		"CA certificate file used to verify upstream server")
-	flag.StringVar(&cfg.clientCert, "cert", "./client.crt",
+	flag.StringVar(&cfg.clientCert, "cert", "",
 		"client certificate for mTLS")
-	flag.StringVar(&cfg.clientKey, "key", "./client.key",
+	flag.StringVar(&cfg.clientKey, "key", "",
 		"client private key for mTLS")
 	flag.StringVar(&cfg.serverName, "servername", "",
-		"TLS ServerName/SNI for upstream (defaults to upstream host)")
+		"TLS ServerName/SNI for upstream")
 
 	var dialTimeoutSec int
 	flag.IntVar(&dialTimeoutSec, "dial-timeout", 10,
@@ -176,8 +168,27 @@ func parseFlags() config {
 
 	cfg.dialTimeout = time.Duration(dialTimeoutSec) * time.Second
 
-	if cfg.listenAddr == "" || cfg.upstreamAddr == "" {
-		fatalf("both -listen and -upstream must be specified")
+	missing := make([]string, 0, 6)
+	if strings.TrimSpace(cfg.listenAddr) == "" {
+		missing = append(missing, "-listen")
+	}
+	if strings.TrimSpace(cfg.upstreamAddr) == "" {
+		missing = append(missing, "-upstream")
+	}
+	if strings.TrimSpace(cfg.caFile) == "" {
+		missing = append(missing, "-ca")
+	}
+	if strings.TrimSpace(cfg.clientCert) == "" {
+		missing = append(missing, "-cert")
+	}
+	if strings.TrimSpace(cfg.clientKey) == "" {
+		missing = append(missing, "-key")
+	}
+	if strings.TrimSpace(cfg.serverName) == "" {
+		missing = append(missing, "-servername")
+	}
+	if len(missing) > 0 {
+		fatalf("missing required flag(s): %s", strings.Join(missing, ", "))
 	}
 
 	return cfg
