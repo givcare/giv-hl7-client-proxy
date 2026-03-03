@@ -28,7 +28,14 @@ type config struct {
 	dialTimeout time.Duration
 	logLevel    string
 	logFile     string
+	showVersion bool
 }
+
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 var appLogger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 	Level: slog.LevelInfo,
@@ -163,8 +170,15 @@ func parseFlags() config {
 		"log verbosity (DEBUG, INFO, WARN, ERROR)")
 	flag.StringVar(&cfg.logFile, "log-file", "",
 		"log file path (defaults to stdout)")
+	flag.BoolVar(&cfg.showVersion, "version", false,
+		"print version information and exit")
 
 	flag.Parse()
+
+	if cfg.showVersion {
+		fmt.Printf("version=%s commit=%s date=%s\n", version, commit, date)
+		os.Exit(0)
+	}
 
 	cfg.dialTimeout = time.Duration(dialTimeoutSec) * time.Second
 
