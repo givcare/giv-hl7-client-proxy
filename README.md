@@ -35,10 +35,10 @@ All options are passed as command-line flags.
 
 ## Usage
 
-### Run with `go run`
+### Run Using the Binary
 
 ```bash
-go run . \
+giv-client-proxy . \
   -listen=127.0.0.1:6660 \
   -upstream=giv-hl7-bridge-sdev.api.givhealthcare.com:3575 \
   -ca=./output/root-ca.pem \
@@ -49,11 +49,11 @@ go run . \
   -log-level=INFO
 ```
 
-### Build and run binary
+### Build and run binary yourself
 
 ```bash
-go build -o mllp-proxy .
-./mllp-proxy \
+go build -o giv-client-proxy .
+./giv-client-proxy \
   -listen=127.0.0.1:6660 \
   -upstream=host:port \
   -ca=./ca.pem \
